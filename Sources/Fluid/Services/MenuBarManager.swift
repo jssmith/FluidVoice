@@ -16,6 +16,8 @@ final class MenuBarManager: ObservableObject {
 
     // Cached menu items to avoid rebuilding entire menu
     private var statusMenuItem: NSMenuItem?
+    private var microphoneMenuItem: NSMenuItem?       // "Microphone ▶" parent item
+    private var copyLastDictationMenuItem: NSMenuItem?
     private var aiMenuItem: NSMenuItem?
     private var rollbackMenuItem: NSMenuItem?
 
@@ -292,8 +294,10 @@ final class MenuBarManager: ObservableObject {
         self.updateMenuBarIcon()
 
         // Create menu
-        self.menu = NSMenu()
-        statusItem.menu = self.menu
+        let menu = NSMenu()
+        menu.delegate = self
+        self.menu = menu
+        statusItem.menu = menu
 
         self.updateMenu()
     }
@@ -319,6 +323,24 @@ final class MenuBarManager: ObservableObject {
         if let statusItem = statusMenuItem {
             menu.addItem(statusItem)
         }
+
+        menu.addItem(.separator())
+
+        // Microphone quick-switch submenu (populated dynamically in menuNeedsUpdate)
+        let micItem = NSMenuItem(title: "Microphone", action: nil, keyEquivalent: "")
+        micItem.submenu = NSMenu(title: "Microphone")
+        menu.addItem(micItem)
+        self.microphoneMenuItem = micItem
+
+        // Copy last dictation
+        let copyItem = NSMenuItem(
+            title: "Copy Last Dictation",
+            action: #selector(self.copyLastDictation),
+            keyEquivalent: ""
+        )
+        copyItem.target = self
+        menu.addItem(copyItem)
+        self.copyLastDictationMenuItem = copyItem
 
         menu.addItem(.separator())
 
@@ -686,5 +708,76 @@ final class MenuBarManager: ObservableObject {
         // Keep ordering explicit to avoid "opened but behind other apps" behavior.
         window.orderFrontRegardless()
         window.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: - Microphone submenu
+
+    /// Rebuilds the microphone submenu with the current list of connected input devices.
+    /// Called from menuNeedsUpdate so the list is always fresh when the user opens the menu.
+    private func rebuildMicrophoneSubmenu() {
+        guard let submenu = self.microphoneMenuItem?.submenu else { return }
+        submenu.removeAllItems()
+
+        let devices = AudioDevice.listInputDevices()
+        let currentDefaultUID = AudioDevice.getDefaultInputDevice()?.uid
+
+        if devices.isEmpty {
+            let empty = NSMenuItem(title: "No microphones found", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            submenu.addItem(empty)
+            return
+        }
+
+        for device in devices {
+            let item = NSMenuItem(
+                title: device.name,
+                action: #selector(self.selectMicrophone(_:)),
+                keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = device.uid
+            item.state = (device.uid == currentDefaultUID) ? .on : .off
+            submenu.addItem(item)
+        }
+    }
+
+    @objc private func selectMicrophone(_ sender: NSMenuItem) {
+        guard let uid = sender.representedObject as? String else { return }
+        let devices = AudioDevice.listInputDevices()
+        guard let device = devices.first(where: { $0.uid == uid }) else { return }
+
+        SettingsStore.shared.preferredInputDeviceUID = uid
+        _ = AudioDevice.setDefaultInputDevice(uid: uid)
+
+        DebugLogger.shared.info("Menu: switched microphone to '\(device.name)'", source: "MenuBarManager")
+    }
+
+    // MARK: - Copy Last Dictation
+
+    private func updateCopyLastDictationItem() {
+        let hasHistory = !TranscriptionHistoryStore.shared.entries.isEmpty
+        self.copyLastDictationMenuItem?.isEnabled = hasHistory
+    }
+
+    @objc private func copyLastDictation() {
+        guard let text = TranscriptionHistoryStore.shared.entries.first?.text, !text.isEmpty else {
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        DebugLogger.shared.info("Menu: copied last dictation to clipboard", source: "MenuBarManager")
+    }
+}
+
+// MARK: - NSMenuDelegate
+
+extension MenuBarManager: NSMenuDelegate {
+    /// Called just before the menu is displayed. Refresh all dynamic content.
+    /// AppKit always calls this on the main thread, so MainActor.assumeIsolated is safe.
+    nonisolated func menuNeedsUpdate(_ menu: NSMenu) {
+        MainActor.assumeIsolated {
+            self.rebuildMicrophoneSubmenu()
+            self.updateCopyLastDictationItem()
+        }
     }
 }
