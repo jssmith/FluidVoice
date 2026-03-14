@@ -64,6 +64,7 @@ struct ContentView: View {
     @State private var appear = false
     @State private var accessibilityEnabled = false
     @State private var hotkeyShortcut: HotkeyShortcut = SettingsStore.shared.hotkeyShortcut
+    @State private var enhancedDictationHotkeyShortcut: HotkeyShortcut = SettingsStore.shared.enhancedDictationHotkeyShortcut
     @State private var commandModeHotkeyShortcut: HotkeyShortcut = SettingsStore.shared.commandModeHotkeyShortcut
     @State private var rewriteModeHotkeyShortcut: HotkeyShortcut = SettingsStore.shared.rewriteModeHotkeyShortcut
     @State private var isCommandModeShortcutEnabled: Bool = SettingsStore.shared.commandModeShortcutEnabled
@@ -73,6 +74,7 @@ struct ContentView: View {
     @State private var isRecordingForCommand: Bool = false // Track if current recording is for command mode
     @State private var activeRecordingMode: ActiveRecordingMode = .none
     @State private var isRecordingShortcut = false
+    @State private var isRecordingEnhancedShortcut = false
     @State private var isRecordingCommandModeShortcut = false
     @State private var isRecordingRewriteShortcut = false
     @State private var pendingModifierFlags: NSEvent.ModifierFlags = []
@@ -84,6 +86,7 @@ struct ContentView: View {
     @State private var previousSidebarItem: SidebarItem? = nil // Track previous for mode transitions
     @State private var playgroundUsed: Bool = SettingsStore.shared.playgroundUsed
     @State private var recordingAppInfo: (name: String, bundleId: String, windowTitle: String)? = nil
+    @State private var dictationAIOverride: Bool? = nil
 
     // Command Mode State
     // @State private var showCommandMode: Bool = false
@@ -160,6 +163,7 @@ struct ContentView: View {
         return nav.onAppear {
             self.appear = true
             self.accessibilityEnabled = self.checkAccessibilityPermissions()
+            self.refreshDictationAIState()
 
             // Handle any pending menu-bar navigation (e.g., Preferences clicked before window existed).
             self.handleMenuBarNavigation(self.menuBarManager.requestedNavigationDestination)
@@ -345,7 +349,11 @@ struct ContentView: View {
                 let eventModifiers = event.modifierFlags.intersection([.function, .command, .option, .control, .shift])
                 let shortcutModifiers = self.hotkeyShortcut.modifierFlags.intersection([.function, .command, .option, .control, .shift])
 
-                let isRecordingAnyShortcut = self.isRecordingShortcut || self.isRecordingCommandModeShortcut || self.isRecordingRewriteShortcut
+                let isRecordingAnyShortcut =
+                    self.isRecordingShortcut
+                    || self.isRecordingEnhancedShortcut
+                    || self.isRecordingCommandModeShortcut
+                    || self.isRecordingRewriteShortcut
 
                 if event.type == .keyDown {
                     if event.keyCode == self.hotkeyShortcut.keyCode && eventModifiers == shortcutModifiers {
@@ -395,6 +403,7 @@ struct ContentView: View {
                     if keyCode == 53 {
                         DebugLogger.shared.debug("NSEvent monitor: Escape pressed, cancelling shortcut recording", source: "ContentView")
                         self.isRecordingShortcut = false
+                        self.isRecordingEnhancedShortcut = false
                         self.isRecordingCommandModeShortcut = false
                         self.isRecordingRewriteShortcut = false
                         self.resetPendingShortcutState()
@@ -410,6 +419,11 @@ struct ContentView: View {
                         SettingsStore.shared.rewriteModeHotkeyShortcut = newShortcut
                         self.hotkeyManager?.updateRewriteModeShortcut(newShortcut)
                         self.isRecordingRewriteShortcut = false
+                    } else if self.isRecordingEnhancedShortcut {
+                        self.enhancedDictationHotkeyShortcut = newShortcut
+                        SettingsStore.shared.enhancedDictationHotkeyShortcut = newShortcut
+                        self.hotkeyManager?.updateEnhancedDictationShortcut(newShortcut)
+                        self.isRecordingEnhancedShortcut = false
                     } else if self.isRecordingCommandModeShortcut {
                         self.commandModeHotkeyShortcut = newShortcut
                         SettingsStore.shared.commandModeHotkeyShortcut = newShortcut
@@ -448,6 +462,11 @@ struct ContentView: View {
                                 SettingsStore.shared.rewriteModeHotkeyShortcut = newShortcut
                                 self.hotkeyManager?.updateRewriteModeShortcut(newShortcut)
                                 self.isRecordingRewriteShortcut = false
+                            } else if self.isRecordingEnhancedShortcut {
+                                self.enhancedDictationHotkeyShortcut = newShortcut
+                                SettingsStore.shared.enhancedDictationHotkeyShortcut = newShortcut
+                                self.hotkeyManager?.updateEnhancedDictationShortcut(newShortcut)
+                                self.isRecordingEnhancedShortcut = false
                             } else if self.isRecordingCommandModeShortcut {
                                 self.commandModeHotkeyShortcut = newShortcut
                                 SettingsStore.shared.commandModeHotkeyShortcut = newShortcut
@@ -507,6 +526,9 @@ struct ContentView: View {
         }
         .onChange(of: self.selectedProviderID) { _, newValue in
             SettingsStore.shared.selectedProviderID = newValue
+        }
+        .onReceive(self.menuBarManager.$aiProcessingEnabled) { _ in
+            self.refreshDictationAIState()
         }
         .onChange(of: self.isCommandModeShortcutEnabled) { newValue in
             SettingsStore.shared.commandModeShortcutEnabled = newValue
@@ -1051,6 +1073,8 @@ struct ContentView: View {
             accessibilityEnabled: self.$accessibilityEnabled,
             hotkeyShortcut: self.$hotkeyShortcut,
             isRecordingShortcut: self.$isRecordingShortcut,
+            enhancedDictationShortcut: self.$enhancedDictationHotkeyShortcut,
+            isRecordingEnhancedShortcut: self.$isRecordingEnhancedShortcut,
             commandModeShortcut: self.$commandModeHotkeyShortcut,
             isRecordingCommandModeShortcut: self.$isRecordingCommandModeShortcut,
             rewriteShortcut: self.$rewriteModeHotkeyShortcut,
@@ -1525,6 +1549,24 @@ struct ContentView: View {
 
     // MARK: - Stop and Process Transcription
 
+    private func shouldUseDictationAI(override: Bool?) -> Bool {
+        switch override {
+        case false:
+            return false
+        case true:
+            return DictationAIPostProcessingGate.isConfigured(ignoreEnabledSetting: true)
+        case nil:
+            return DictationAIPostProcessingGate.isConfigured()
+        }
+    }
+
+    private func refreshDictationAIState() {
+        let isLocked = self.dictationAIOverride != nil
+            && (self.activeRecordingMode == .dictate || self.asr.isRunning || NotchContentState.shared.isProcessing)
+        let effectiveEnabled = self.shouldUseDictationAI(override: self.dictationAIOverride)
+        NotchContentState.shared.setDictationAIState(enabled: effectiveEnabled, locked: isLocked)
+    }
+
     private func stopAndProcessTranscription() async {
         DebugLogger.shared.debug("stopAndProcessTranscription called", source: "ContentView")
 
@@ -1532,10 +1574,16 @@ struct ContentView: View {
         let modeAtStop = self.activeRecordingMode
         let wasRewriteMode = modeAtStop == .edit || self.isRecordingForRewrite
         let wasCommandMode = modeAtStop == .command || self.isRecordingForCommand
+        let dictationAIOverrideAtStop = self.dictationAIOverride
         DebugLogger.shared.info(
             "Routing decision snapshot | activeMode=\(modeAtStop.rawValue) | rewrite=\(wasRewriteMode) | command=\(wasCommandMode) | overlay=\(NotchContentState.shared.mode.rawValue)",
             source: "ContentView"
         )
+
+        defer {
+            self.dictationAIOverride = nil
+            self.refreshDictationAIState()
+        }
 
         self.clearActiveRecordingMode()
 
@@ -1623,7 +1671,7 @@ struct ContentView: View {
         var finalText: String
 
         // Check if we should use AI processing
-        let shouldUseAI = DictationAIPostProcessingGate.isConfigured()
+        let shouldUseAI = self.shouldUseDictationAI(override: dictationAIOverrideAtStop)
 
         if shouldUseAI {
             DebugLogger.shared.debug("Routing transcription through AI post-processing", source: "ContentView")
@@ -1967,6 +2015,9 @@ struct ContentView: View {
     }
 
     private func setActiveRecordingMode(_ mode: ActiveRecordingMode) {
+        if mode != .dictate {
+            self.dictationAIOverride = nil
+        }
         self.activeRecordingMode = mode
         switch mode {
         case .none, .dictate:
@@ -1979,6 +2030,7 @@ struct ContentView: View {
             self.isRecordingForCommand = true
             self.isRecordingForRewrite = false
         }
+        self.refreshDictationAIState()
     }
 
     private func clearActiveRecordingMode() {
@@ -2056,13 +2108,15 @@ struct ContentView: View {
     }
 
     // Capture app context at start to avoid mismatches if the user switches apps mid-session
-    private func startRecording() {
+    private func startDictationRecording(aiOverride: Bool?) {
         let model = SettingsStore.shared.selectedSpeechModel
         DebugLogger.shared.info(
-            "ContentView: startRecording() for model=\(model.displayName), supportsStreaming=\(model.supportsStreaming)",
+            "ContentView: startDictationRecording() for model=\(model.displayName), supportsStreaming=\(model.supportsStreaming), aiOverride=\(String(describing: aiOverride))",
             source: "ContentView"
         )
+        self.dictationAIOverride = aiOverride
         self.setActiveRecordingMode(.dictate)
+        self.refreshDictationAIState()
 
         // Ensure normal dictation mode is set (command/rewrite modes set their own)
         if !self.isRecordingForCommand, !self.isRecordingForRewrite {
@@ -2096,6 +2150,10 @@ struct ContentView: View {
                 DebugLogger.shared.error("Failed to pre-load model: \(error)", source: "ContentView")
             }
         }
+    }
+
+    private func startRecording() {
+        self.startDictationRecording(aiOverride: nil)
     }
 
     /// Best-effort: re-activate the app that was focused when recording started.
@@ -2308,6 +2366,7 @@ struct ContentView: View {
         }
         NotchContentState.shared.onToggleAIProcessingRequested = {
             _ = self.menuBarManager.toggleAIProcessingEnabled()
+            self.refreshDictationAIState()
         }
         NotchContentState.shared.onOpenPreferencesRequested = {
             self.menuBarManager.openPreferencesFromUI()
@@ -2318,13 +2377,14 @@ struct ContentView: View {
         self.hotkeyManager = GlobalHotkeyManager(
             asrService: self.asr,
             shortcut: self.hotkeyShortcut,
+            enhancedDictationShortcut: self.enhancedDictationHotkeyShortcut,
             commandModeShortcut: self.commandModeHotkeyShortcut,
             rewriteModeShortcut: self.rewriteModeHotkeyShortcut,
             commandModeShortcutEnabled: self.isCommandModeShortcutEnabled,
             rewriteModeShortcutEnabled: self.isRewriteModeShortcutEnabled,
             startRecordingCallback: {
                 DebugLogger.shared.debug("ContentView: startRecordingCallback invoked by hotkey", source: "ContentView")
-                self.startRecording()
+                self.startDictationRecording(aiOverride: false)
             },
             dictationModeCallback: {
                 DebugLogger.shared.info("Dictate mode triggered", source: "ContentView")
@@ -2332,17 +2392,19 @@ struct ContentView: View {
                     "ContentView: selected model for dictate hotkey=\(SettingsStore.shared.selectedSpeechModel.displayName)",
                     source: "ContentView"
                 )
-                self.setActiveRecordingMode(.dictate)
-                self.rewriteModeService.clearState()
-                self.menuBarManager.setOverlayMode(.dictation)
-
                 guard !self.asr.isRunning else { return }
-                if SettingsStore.shared.enableTranscriptionSounds {
-                    TranscriptionSoundPlayer.shared.playStartSound()
-                }
-                Task {
-                    await self.asr.start()
-                }
+                self.rewriteModeService.clearState()
+                self.startDictationRecording(aiOverride: false)
+            },
+            enhancedDictationModeCallback: {
+                DebugLogger.shared.info("Enhanced dictate mode triggered", source: "ContentView")
+                DebugLogger.shared.debug(
+                    "ContentView: selected model for enhanced dictate hotkey=\(SettingsStore.shared.selectedSpeechModel.displayName)",
+                    source: "ContentView"
+                )
+                guard !self.asr.isRunning else { return }
+                self.rewriteModeService.clearState()
+                self.startDictationRecording(aiOverride: true)
             },
             stopAndProcessCallback: {
                 await self.stopAndProcessTranscription()

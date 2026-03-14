@@ -6,9 +6,9 @@ enum DictationAIPostProcessingGate {
     /// - Requires `SettingsStore.shared.enableAIProcessing == true`
     /// - For Apple Intelligence: requires `AppleIntelligenceService.isAvailable`
     /// - For other providers: requires a local endpoint OR a non-empty API key
-    static func isConfigured() -> Bool {
+    static func isConfigured(ignoreEnabledSetting: Bool = false) -> Bool {
         let settings = SettingsStore.shared
-        guard settings.enableAIProcessing else { return false }
+        guard ignoreEnabledSetting || settings.enableAIProcessing else { return false }
 
         let providerID = settings.selectedProviderID
         if providerID == "apple-intelligence" {

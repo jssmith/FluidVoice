@@ -16,6 +16,7 @@ final class MenuBarManager: ObservableObject {
 
     // Cached menu items to avoid rebuilding entire menu
     private var statusMenuItem: NSMenuItem?
+    private var activeMicMenuItem: NSMenuItem?
     private var aiMenuItem: NSMenuItem?
     private var rollbackMenuItem: NSMenuItem?
 
@@ -100,6 +101,15 @@ final class MenuBarManager: ObservableObject {
                 if SettingsStore.shared.enableStreamingPreview {
                     NotchOverlayManager.shared.updateTranscriptionText(newText)
                 }
+            }
+            .store(in: &self.cancellables)
+
+        // Forward active microphone name to the notch overlay and refresh menu
+        asrService.$activeMicrophoneName
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] name in
+                NotchContentState.shared.activeMicrophoneName = name
+                self?.updateMenuItemsText()
             }
             .store(in: &self.cancellables)
 
@@ -320,6 +330,13 @@ final class MenuBarManager: ObservableObject {
             menu.addItem(statusItem)
         }
 
+        // Active microphone name (shown when recording)
+        self.activeMicMenuItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        self.activeMicMenuItem?.isEnabled = false
+        if let micItem = activeMicMenuItem {
+            menu.addItem(micItem)
+        }
+
         menu.addItem(.separator())
 
         // AI Processing Toggle
@@ -394,6 +411,16 @@ final class MenuBarManager: ObservableObject {
         let hotkeyInfo = hotkeyShortcut.displayString.isEmpty ? "" : " (\(hotkeyShortcut.displayString))"
         let statusTitle = self.isRecording ? "Recording...\(hotkeyInfo)" : "Ready to Record\(hotkeyInfo)"
         self.statusMenuItem?.title = statusTitle
+
+        // Show active microphone name while recording
+        let micName = self.asrService?.activeMicrophoneName ?? ""
+        if self.isRecording, !micName.isEmpty {
+            self.activeMicMenuItem?.title = "Mic: \(micName)"
+            self.activeMicMenuItem?.isHidden = false
+        } else {
+            self.activeMicMenuItem?.title = ""
+            self.activeMicMenuItem?.isHidden = true
+        }
 
         // Update AI toggle text
         let aiTitle = self.aiProcessingEnabled ? "Disable AI Processing" : "Enable AI Processing"

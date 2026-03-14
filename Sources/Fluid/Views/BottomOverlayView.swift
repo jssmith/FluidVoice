@@ -2068,8 +2068,8 @@ struct BottomOverlayView: View {
     }
 
     private var aiToggleChip: some View {
-        let disabled = self.contentState.isProcessing
-        let isEnabled = self.settings.enableAIProcessing
+        let disabled = self.contentState.isProcessing || self.contentState.isDictationAISelectionLocked
+        let isEnabled = self.contentState.effectiveDictationAIEnabled
         return HStack(spacing: self.isCompactControls ? 0 : 5) {
             if self.isCompactControls {
                 Text(isEnabled ? "AI On" : "AI Off")
@@ -2110,7 +2110,11 @@ struct BottomOverlayView: View {
             self.closeActionsMenu()
             self.contentState.onToggleAIProcessingRequested?()
         }
-        .help("Toggle AI enhancement for dictation")
+        .help(
+            self.contentState.isDictationAISelectionLocked
+                ? "AI enhancement is locked by the shortcut used for this recording"
+                : "Toggle AI enhancement for dictation"
+        )
         .opacity(disabled ? 0.65 : 1)
     }
 

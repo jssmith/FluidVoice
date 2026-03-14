@@ -23,6 +23,8 @@ struct SettingsView: View {
     @Binding var accessibilityEnabled: Bool
     @Binding var hotkeyShortcut: HotkeyShortcut
     @Binding var isRecordingShortcut: Bool
+    @Binding var enhancedDictationShortcut: HotkeyShortcut
+    @Binding var isRecordingEnhancedShortcut: Bool
     @Binding var commandModeShortcut: HotkeyShortcut
     @Binding var isRecordingCommandModeShortcut: Bool
     @Binding var rewriteShortcut: HotkeyShortcut
@@ -484,13 +486,27 @@ struct SettingsView: View {
                                     self.shortcutRow(
                                         icon: "mic.fill",
                                         iconColor: .secondary,
-                                        title: "Transcribe Mode",
-                                        description: "Dictate text anywhere",
+                                        title: "Dictation",
+                                        description: "Fast speech-to-text without AI cleanup",
                                         shortcut: self.hotkeyShortcut,
                                         isRecording: self.isRecordingShortcut,
                                         onChangePressed: {
                                             DebugLogger.shared.debug("Starting to record new transcribe shortcut", source: "SettingsView")
                                             self.isRecordingShortcut = true
+                                        }
+                                    )
+                                    Divider().opacity(0.2).padding(.vertical, 4)
+
+                                    self.shortcutRow(
+                                        icon: "brain",
+                                        iconColor: .secondary,
+                                        title: "Enhanced Dictation",
+                                        description: "Dictate text with AI cleanup",
+                                        shortcut: self.enhancedDictationShortcut,
+                                        isRecording: self.isRecordingEnhancedShortcut,
+                                        onChangePressed: {
+                                            DebugLogger.shared.debug("Starting to record new enhanced dictation shortcut", source: "SettingsView")
+                                            self.isRecordingEnhancedShortcut = true
                                         }
                                     )
                                     Divider().opacity(0.2).padding(.vertical, 4)
@@ -752,6 +768,14 @@ struct SettingsView: View {
                                     }
 
                                     SettingsStore.shared.preferredInputDeviceUID = newUID
+
+                                    // Promote to top of available devices in the ranking
+                                    let name = self.inputDevices.first(where: { $0.uid == newUID })?.name ?? ""
+                                    let availableUIDs = Set(self.inputDevices.map { $0.uid })
+                                    SettingsStore.shared.promoteMicrophoneToTopOfAvailable(
+                                        uid: newUID, name: name, availableUIDs: availableUIDs
+                                    )
+
                                     // Only change system default if sync is enabled
                                     if SettingsStore.shared.syncAudioDevicesWithSystem {
                                         _ = AudioDevice.setDefaultInputDevice(uid: newUID)
@@ -854,10 +878,13 @@ struct SettingsView: View {
                                 }
                             }
 
-                            // REMOVED: Sync mode toggle
-                            // Independent mode doesn't work for aggregate devices (Bluetooth, etc.)
-                            // due to CoreAudio limitation (OSStatus -10851)
-                            // Always use sync mode for reliability across all device types
+                            Divider().opacity(0.2)
+
+                            // Microphone priority ranking
+                            MicrophoneRankingView(
+                                connectedDeviceUIDs: Set(self.inputDevices.map { $0.uid }),
+                                activeDeviceUID: self.selectedInputUID.isEmpty ? nil : self.selectedInputUID
+                            )
                         }
                     }
                     .padding(16)

@@ -20,9 +20,14 @@ class NotchContentState: ObservableObject {
     @Published var mode: OverlayMode = .dictation
     @Published var promptPickerMode: SettingsStore.PromptMode = .dictate
     @Published var isProcessing: Bool = false // AI processing state
+    @Published var effectiveDictationAIEnabled: Bool = SettingsStore.shared.enableAIProcessing
+    @Published var isDictationAISelectionLocked: Bool = false
 
     // Icon of the target app (where text will be typed)
     @Published var targetAppIcon: NSImage?
+
+    /// Name of the microphone currently in use for this recording session.
+    @Published var activeMicrophoneName: String = ""
 
     /// The PID of the app we should restore focus to after interacting with overlays.
     /// Captured at recording start to keep the target stable for the session.
@@ -81,6 +86,11 @@ class NotchContentState: ObservableObject {
     /// Set AI processing state
     func setProcessing(_ processing: Bool) {
         self.isProcessing = processing
+    }
+
+    func setDictationAIState(enabled: Bool, locked: Bool) {
+        self.effectiveDictationAIEnabled = enabled
+        self.isDictationAISelectionLocked = locked
     }
 
     /// Update transcription and recompute cached lines
@@ -461,6 +471,20 @@ struct NotchExpandedView: View {
                             self.handlePromptHover(hovering)
                         }
                 }
+            }
+
+            // Active microphone name (shown while recording and not processing)
+            if !self.contentState.activeMicrophoneName.isEmpty && !self.contentState.isProcessing {
+                HStack(spacing: 4) {
+                    Image(systemName: "mic.fill")
+                        .font(.system(size: 7, weight: .medium))
+                        .foregroundStyle(.white.opacity(0.4))
+                    Text(self.contentState.activeMicrophoneName)
+                        .font(.system(size: 8, weight: .regular))
+                        .foregroundStyle(.white.opacity(0.4))
+                        .lineLimit(1)
+                }
+                .transition(.opacity)
             }
 
             // Prompt selector

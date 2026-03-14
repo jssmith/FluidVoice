@@ -32,12 +32,14 @@ final class GlobalHotkeyManager: NSObject {
     private nonisolated(unsafe) var runLoopSource: CFRunLoopSource?
     private let asrService: ASRService
     private var shortcut: HotkeyShortcut
+    private var enhancedDictationShortcut: HotkeyShortcut
     private var commandModeShortcut: HotkeyShortcut
     private var rewriteModeShortcut: HotkeyShortcut
     private var commandModeShortcutEnabled: Bool
     private var rewriteModeShortcutEnabled: Bool
     private var startRecordingCallback: (() async -> Void)?
     private var dictationModeCallback: (() async -> Void)?
+    private var enhancedDictationModeCallback: (() async -> Void)?
     private var stopAndProcessCallback: (() async -> Void)?
     private var commandModeCallback: (() async -> Void)?
     private var rewriteModeCallback: (() async -> Void)?
@@ -103,12 +105,14 @@ final class GlobalHotkeyManager: NSObject {
     init(
         asrService: ASRService,
         shortcut: HotkeyShortcut,
+        enhancedDictationShortcut: HotkeyShortcut,
         commandModeShortcut: HotkeyShortcut,
         rewriteModeShortcut: HotkeyShortcut,
         commandModeShortcutEnabled: Bool,
         rewriteModeShortcutEnabled: Bool,
         startRecordingCallback: (() async -> Void)? = nil,
         dictationModeCallback: (() async -> Void)? = nil,
+        enhancedDictationModeCallback: (() async -> Void)? = nil,
         stopAndProcessCallback: (() async -> Void)? = nil,
         commandModeCallback: (() async -> Void)? = nil,
         rewriteModeCallback: (() async -> Void)? = nil,
@@ -118,12 +122,14 @@ final class GlobalHotkeyManager: NSObject {
     ) {
         self.asrService = asrService
         self.shortcut = shortcut
+        self.enhancedDictationShortcut = enhancedDictationShortcut
         self.commandModeShortcut = commandModeShortcut
         self.rewriteModeShortcut = rewriteModeShortcut
         self.commandModeShortcutEnabled = commandModeShortcutEnabled
         self.rewriteModeShortcutEnabled = rewriteModeShortcutEnabled
         self.startRecordingCallback = startRecordingCallback
         self.dictationModeCallback = dictationModeCallback
+        self.enhancedDictationModeCallback = enhancedDictationModeCallback
         self.stopAndProcessCallback = stopAndProcessCallback
         self.commandModeCallback = commandModeCallback
         self.rewriteModeCallback = rewriteModeCallback
@@ -163,6 +169,11 @@ final class GlobalHotkeyManager: NSObject {
     func updateCommandModeShortcut(_ newShortcut: HotkeyShortcut) {
         self.commandModeShortcut = newShortcut
         DebugLogger.shared.info("Updated command mode hotkey", source: "GlobalHotkeyManager")
+    }
+
+    func updateEnhancedDictationShortcut(_ newShortcut: HotkeyShortcut) {
+        self.enhancedDictationShortcut = newShortcut
+        DebugLogger.shared.info("Updated enhanced dictation hotkey", source: "GlobalHotkeyManager")
     }
 
     func setRewriteModeCallback(_ callback: @escaping () async -> Void) {
@@ -423,6 +434,50 @@ final class GlobalHotkeyManager: NSObject {
             }
 
             // Then check transcription hotkey
+            if self.matchesEnhancedDictationShortcut(keyCode: keyCode, modifiers: eventModifiers) {
+                if self.pressAndHoldMode {
+                    if !self.isKeyPressed {
+                        self.isKeyPressed = true
+                        if self.asrService.isRunning {
+                            let isSameMode = self.isDictateRecordingProvider?() ?? false
+                            DebugLogger.shared.info(
+                                "Hotkey route | pressed=dictate-enhanced | active=\(isSameMode ? "dictate" : "other") | asrRunning=true | action=\(isSameMode ? "stop" : "switch")",
+                                source: "GlobalHotkeyManager"
+                            )
+                            if !isSameMode {
+                                self.triggerEnhancedDictationMode()
+                            }
+                        } else {
+                            DebugLogger.shared.info(
+                                "Hotkey route | pressed=dictate-enhanced | active=none | asrRunning=false | action=start",
+                                source: "GlobalHotkeyManager"
+                            )
+                            self.triggerEnhancedDictationMode()
+                        }
+                    }
+                } else {
+                    if self.asrService.isRunning {
+                        let isSameMode = self.isDictateRecordingProvider?() ?? false
+                        DebugLogger.shared.info(
+                            "Hotkey route | pressed=dictate-enhanced | active=\(isSameMode ? "dictate" : "other") | asrRunning=true | action=\(isSameMode ? "stop" : "switch")",
+                            source: "GlobalHotkeyManager"
+                        )
+                        if isSameMode {
+                            self.stopRecordingIfNeeded()
+                        } else {
+                            self.triggerEnhancedDictationMode()
+                        }
+                    } else {
+                        DebugLogger.shared.info(
+                            "Hotkey route | pressed=dictate-enhanced | active=none | asrRunning=false | action=start",
+                            source: "GlobalHotkeyManager"
+                        )
+                        self.triggerEnhancedDictationMode()
+                    }
+                }
+                return nil
+            }
+
             if self.matchesShortcut(keyCode: keyCode, modifiers: eventModifiers) {
                 if self.pressAndHoldMode {
                     if !self.isKeyPressed {
@@ -445,7 +500,7 @@ final class GlobalHotkeyManager: NSObject {
                                 "Hotkey route | pressed=dictate | active=none | asrRunning=false | action=start",
                                 source: "GlobalHotkeyManager"
                             )
-                            self.startRecordingIfNeeded()
+                            self.triggerDictationMode()
                         }
                     }
                 } else {
@@ -496,7 +551,7 @@ final class GlobalHotkeyManager: NSObject {
 
             // Transcription key up
             // Note: Only check keyCode, not modifiers - user may release modifier before/with main key
-            if self.pressAndHoldMode, self.isKeyPressed, keyCode == self.shortcut.keyCode {
+            if self.pressAndHoldMode, self.isKeyPressed, self.matchesAnyDictationReleaseKey(keyCode: keyCode) {
                 self.isKeyPressed = false
                 self.stopRecordingIfNeeded()
                 return nil
@@ -658,12 +713,8 @@ final class GlobalHotkeyManager: NSObject {
                 }
             }
 
-            // Check transcription shortcut (if it's a modifier-only shortcut)
-            guard self.shortcut.modifierFlags.isEmpty else { break }
-
-            if keyCode == self.shortcut.keyCode {
+            if self.matchesEnhancedDictationModifierShortcutOnFlagsChanged(keyCode: keyCode, modifiers: eventModifiers) {
                 if isModifierPressed {
-                    // Modifier pressed down
                     self.modifierOnlyKeyDown = true
                     self.otherKeyPressedDuringModifier = false
                     self.modifierPressStartTime = Date()
@@ -671,68 +722,129 @@ final class GlobalHotkeyManager: NSObject {
                     if self.pressAndHoldMode {
                         if !self.isKeyPressed {
                             self.isKeyPressed = true
-                            // Delay start by 150ms to detect if this is a key combo
                             self.pendingHoldModeStart?.cancel()
                             self.pendingHoldModeType = .transcription
                             self.pendingHoldModeStart = Task { @MainActor [weak self] in
-                                try? await Task.sleep(nanoseconds: 150_000_000) // 150ms
+                                try? await Task.sleep(nanoseconds: 150_000_000)
                                 guard let self = self, !Task.isCancelled else { return }
                                 guard self.isKeyPressed, !self.otherKeyPressedDuringModifier else {
-                                    DebugLogger.shared.debug("Transcription hold start cancelled - key combo detected", source: "GlobalHotkeyManager")
+                                    DebugLogger.shared.debug("Enhanced dictation hold start cancelled - key combo detected", source: "GlobalHotkeyManager")
                                     return
                                 }
-                                DebugLogger.shared.info("Transcription modifier held (hold mode) - starting after delay", source: "GlobalHotkeyManager")
-                                self.startRecordingIfNeeded()
+                                DebugLogger.shared.info("Enhanced dictation modifier held (hold mode) - starting after delay", source: "GlobalHotkeyManager")
+                                self.triggerEnhancedDictationMode()
                             }
                         }
                     }
-                    // Toggle mode: do NOT trigger yet, wait for release
                 } else {
-                    // Modifier released
                     let wasCleanPress = !self.otherKeyPressedDuringModifier
                     self.modifierOnlyKeyDown = false
                     self.otherKeyPressedDuringModifier = false
                     self.modifierPressStartTime = nil
 
                     if self.pressAndHoldMode {
-                        // Cancel pending start if not yet triggered
                         self.pendingHoldModeStart?.cancel()
                         self.pendingHoldModeStart = nil
                         self.pendingHoldModeType = nil
 
                         if self.isKeyPressed {
                             self.isKeyPressed = false
-                            // Only stop if recording actually started
                             if self.asrService.isRunning {
                                 self.stopRecordingIfNeeded()
                             }
                         }
                     } else if wasCleanPress {
-                        // Toggle mode: only trigger on release if no other key was pressed
                         if self.asrService.isRunning {
                             let isSameMode = self.isDictateRecordingProvider?() ?? false
                             DebugLogger.shared.info(
-                                "Hotkey route | pressed=dictate(mod) | active=\(isSameMode ? "dictate" : "other") | asrRunning=true | action=\(isSameMode ? "stop" : "switch")",
+                                "Hotkey route | pressed=dictate-enhanced(mod) | active=\(isSameMode ? "dictate" : "other") | asrRunning=true | action=\(isSameMode ? "stop" : "switch")",
                                 source: "GlobalHotkeyManager"
                             )
                             if isSameMode {
                                 self.stopRecordingIfNeeded()
                             } else {
-                                self.triggerDictationMode()
+                                self.triggerEnhancedDictationMode()
                             }
                         } else {
                             DebugLogger.shared.info(
-                                "Hotkey route | pressed=dictate(mod) | active=none | asrRunning=false | action=start",
+                                "Hotkey route | pressed=dictate-enhanced(mod) | active=none | asrRunning=false | action=start",
                                 source: "GlobalHotkeyManager"
                             )
-                            self.triggerDictationMode()
+                            self.triggerEnhancedDictationMode()
                         }
                     } else {
-                        DebugLogger.shared.debug("Transcription modifier released but another key was pressed - ignoring", source: "GlobalHotkeyManager")
+                        DebugLogger.shared.debug("Enhanced dictation modifier released but another key was pressed - ignoring", source: "GlobalHotkeyManager")
                     }
                 }
                 return nil
             }
+
+            // Check transcription shortcut (if it's a modifier-only shortcut)
+            guard self.matchesDictationModifierShortcutOnFlagsChanged(self.shortcut, keyCode: keyCode, modifiers: eventModifiers) else { break }
+
+            if isModifierPressed {
+                self.modifierOnlyKeyDown = true
+                self.otherKeyPressedDuringModifier = false
+                self.modifierPressStartTime = Date()
+
+                if self.pressAndHoldMode {
+                    if !self.isKeyPressed {
+                        self.isKeyPressed = true
+                        self.pendingHoldModeStart?.cancel()
+                        self.pendingHoldModeType = .transcription
+                        self.pendingHoldModeStart = Task { @MainActor [weak self] in
+                            try? await Task.sleep(nanoseconds: 150_000_000)
+                            guard let self = self, !Task.isCancelled else { return }
+                            guard self.isKeyPressed, !self.otherKeyPressedDuringModifier else {
+                                DebugLogger.shared.debug("Transcription hold start cancelled - key combo detected", source: "GlobalHotkeyManager")
+                                return
+                            }
+                            DebugLogger.shared.info("Transcription modifier held (hold mode) - starting after delay", source: "GlobalHotkeyManager")
+                            self.triggerDictationMode()
+                        }
+                    }
+                }
+            } else {
+                let wasCleanPress = !self.otherKeyPressedDuringModifier
+                self.modifierOnlyKeyDown = false
+                self.otherKeyPressedDuringModifier = false
+                self.modifierPressStartTime = nil
+
+                if self.pressAndHoldMode {
+                    self.pendingHoldModeStart?.cancel()
+                    self.pendingHoldModeStart = nil
+                    self.pendingHoldModeType = nil
+
+                    if self.isKeyPressed {
+                        self.isKeyPressed = false
+                        if self.asrService.isRunning {
+                            self.stopRecordingIfNeeded()
+                        }
+                    }
+                } else if wasCleanPress {
+                    if self.asrService.isRunning {
+                        let isSameMode = self.isDictateRecordingProvider?() ?? false
+                        DebugLogger.shared.info(
+                            "Hotkey route | pressed=dictate(mod) | active=\(isSameMode ? "dictate" : "other") | asrRunning=true | action=\(isSameMode ? "stop" : "switch")",
+                            source: "GlobalHotkeyManager"
+                        )
+                        if isSameMode {
+                            self.stopRecordingIfNeeded()
+                        } else {
+                            self.triggerDictationMode()
+                        }
+                    } else {
+                        DebugLogger.shared.info(
+                            "Hotkey route | pressed=dictate(mod) | active=none | asrRunning=false | action=start",
+                            source: "GlobalHotkeyManager"
+                        )
+                        self.triggerDictationMode()
+                    }
+                } else {
+                    DebugLogger.shared.debug("Transcription modifier released but another key was pressed - ignoring", source: "GlobalHotkeyManager")
+                }
+            }
+            return nil
 
         default:
             break
@@ -789,6 +901,23 @@ final class GlobalHotkeyManager: NSObject {
                     source: "GlobalHotkeyManager"
                 )
                 await self.asrService.start()
+            }
+        }
+    }
+
+    private func triggerEnhancedDictationMode() {
+        Task { @MainActor [weak self] in
+            guard let self = self else { return }
+            let model = SettingsStore.shared.selectedSpeechModel
+            DebugLogger.shared.info("Enhanced dictation hotkey triggered", source: "GlobalHotkeyManager")
+            DebugLogger.shared.debug(
+                "GlobalHotkeyManager: enhanced dictate callback path, isRunning=\(self.asrService.isRunning), isReady=\(self.asrService.isAsrReady), model=\(model.displayName)",
+                source: "GlobalHotkeyManager"
+            )
+            if let callback = self.enhancedDictationModeCallback {
+                await callback()
+            } else {
+                self.triggerDictationMode()
             }
         }
     }
@@ -909,6 +1038,50 @@ final class GlobalHotkeyManager: NSObject {
         let relevantModifiers: NSEvent.ModifierFlags = modifiers.intersection([.function, .command, .option, .control, .shift])
         let shortcutModifiers = self.rewriteModeShortcut.modifierFlags.intersection([.function, .command, .option, .control, .shift])
         return keyCode == self.rewriteModeShortcut.keyCode && relevantModifiers == shortcutModifiers
+    }
+
+    private func matchesEnhancedDictationShortcut(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        let relevantModifiers: NSEvent.ModifierFlags = modifiers.intersection([.function, .command, .option, .control, .shift])
+        let shortcutModifiers = self.enhancedDictationShortcut.modifierFlags.intersection([.function, .command, .option, .control, .shift])
+        return keyCode == self.enhancedDictationShortcut.keyCode && relevantModifiers == shortcutModifiers
+    }
+
+    private func matchesAnyDictationReleaseKey(keyCode: UInt16) -> Bool {
+        keyCode == self.shortcut.keyCode || keyCode == self.enhancedDictationShortcut.keyCode
+    }
+
+    private func matchesEnhancedDictationModifierShortcutOnFlagsChanged(keyCode: UInt16, modifiers: NSEvent.ModifierFlags) -> Bool {
+        self.matchesDictationModifierShortcutOnFlagsChanged(self.enhancedDictationShortcut, keyCode: keyCode, modifiers: modifiers)
+    }
+
+    private func matchesDictationModifierShortcutOnFlagsChanged(
+        _ shortcut: HotkeyShortcut,
+        keyCode: UInt16,
+        modifiers: NSEvent.ModifierFlags
+    ) -> Bool {
+        guard keyCode == shortcut.keyCode else { return false }
+        guard let ownModifier = self.modifierFlag(for: keyCode) else { return false }
+
+        let relevantModifiers = modifiers.intersection([.function, .command, .option, .control, .shift])
+        let shortcutModifiers = shortcut.modifierFlags.intersection([.function, .command, .option, .control, .shift])
+        return relevantModifiers.subtracting(ownModifier) == shortcutModifiers
+    }
+
+    private func modifierFlag(for keyCode: UInt16) -> NSEvent.ModifierFlags? {
+        switch keyCode {
+        case 54, 55:
+            return .command
+        case 58, 61:
+            return .option
+        case 59, 62:
+            return .control
+        case 56, 60:
+            return .shift
+        case 63:
+            return .function
+        default:
+            return nil
+        }
     }
 
     func isEventTapEnabled() -> Bool {

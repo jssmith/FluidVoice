@@ -99,6 +99,7 @@ private actor ModelDownloadRegistry {
 @MainActor
 final class ASRService: ObservableObject {
     @Published var isRunning: Bool = false
+    @Published var activeMicrophoneName: String = ""
     @Published var finalText: String = ""
     @Published var partialTranscription: String = ""
     @Published var wordBoostStatusText: String = "Word boost: off"
@@ -663,7 +664,8 @@ final class ASRService: ObservableObject {
             }
 
             self.isRunning = true
-            DebugLogger.shared.info("✅ isRunning set to TRUE", source: "ASRService")
+            self.activeMicrophoneName = AudioDevice.getDefaultInputDevice()?.name ?? ""
+            DebugLogger.shared.info("✅ isRunning set to TRUE (mic: \(self.activeMicrophoneName))", source: "ASRService")
 
             // Start monitoring the currently bound device for disconnection
             if let currentDevice = getCurrentlyBoundInputDevice() {
@@ -761,11 +763,12 @@ final class ASRService: ObservableObject {
         DebugLogger.shared.debug("📍 Preparing final transcription", source: "ASRService")
 
         // CRITICAL: Set isRunning to false FIRST to signal any in-flight chunks to abort early
-        DebugLogger.shared.debug("🚫 Setting isRunning = false...", source: "ASRService")
+        DebugLogger.shared.debug("Setting isRunning = false...", source: "ASRService")
         self.isRunning = false
-        DebugLogger.shared.debug("🚫 Setting audioCapturePipeline recording = false...", source: "ASRService")
+        self.activeMicrophoneName = ""
+        DebugLogger.shared.debug("Setting audioCapturePipeline recording = false...", source: "ASRService")
         self.audioCapturePipeline.setRecordingEnabled(false)
-        DebugLogger.shared.debug("✅ isRunning and capture pipeline disabled", source: "ASRService")
+        DebugLogger.shared.debug("isRunning and capture pipeline disabled", source: "ASRService")
 
         // Stop monitoring device to prevent callbacks after stop
         DebugLogger.shared.debug("👁️ Stopping device monitoring...", source: "ASRService")
@@ -910,10 +913,11 @@ final class ASRService: ObservableObject {
         let shouldResumeMedia = SettingsStore.shared.pauseMediaDuringTranscription && self.didPauseMediaForThisSession
         self.didPauseMediaForThisSession = false // Reset for next session
 
-        DebugLogger.shared.info("🛑 Stopping recording - releasing audio devices", source: "ASRService")
+        DebugLogger.shared.info("Stopping recording - releasing audio devices", source: "ASRService")
 
         // CRITICAL: Set isRunning to false FIRST to signal any in-flight chunks to abort early
         self.isRunning = false
+        self.activeMicrophoneName = ""
         self.audioCapturePipeline.setRecordingEnabled(false)
 
         // Stop monitoring device
@@ -1590,72 +1594,47 @@ final class ASRService: ObservableObject {
         DebugLogger.shared.debug("Stopped monitoring device ID: \(deviceID)", source: "ASRService")
     }
 
-    /// Handles device list changes (new device connected or device removed)
+    /// Handles device list changes (new device connected or device removed).
+    /// Applies the ranked microphone preference to auto-switch to the highest-priority available device.
     private func handleDeviceListChanged() {
-        DebugLogger.shared.info("🔄 Device list changed - checking for new/removed devices", source: "ASRService")
+        DebugLogger.shared.info("Device list changed - evaluating microphone ranking", source: "ASRService")
 
         // Perform CoreAudio queries off the main thread — during a device topology change
         // the HAL may still be settling, and synchronous queries on main can deadlock.
-        let preferredUID = SettingsStore.shared.preferredInputDeviceUID
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let currentDevices = AudioDevice.listInputDevices()
             let systemDefault = AudioDevice.getDefaultInputDevice()
 
             DispatchQueue.main.async { [weak self] in
                 guard let self else { return }
-                let cachedUIDs = self.cachedDeviceUIDs
 
-                DebugLogger.shared.debug("Current input devices: \(currentDevices.map { $0.name }.joined(separator: ", "))", source: "ASRService")
+                DebugLogger.shared.debug(
+                    "Current input devices: \(currentDevices.map { $0.name }.joined(separator: ", "))",
+                    source: "ASRService"
+                )
 
-                // Check if preferred device is now available (for auto-switch)
-                if let preferredUID,
-                   let preferredDevice = currentDevices.first(where: { $0.uid == preferredUID })
-                {
-                    if let currentDevice = self.getCurrentlyBoundInputDevice(),
-                       currentDevice.uid != preferredUID,
-                       currentDevice.uid == systemDefault?.uid
-                    {
-                        DebugLogger.shared.info(
-                            "🔌 Preferred device '\(preferredDevice.name)' reconnected. Auto-switching...",
-                            source: "ASRService"
-                        )
-
-                        if self.isRunning {
-                            DebugLogger.shared.info("Recording in progress - restarting engine with preferred device", source: "ASRService")
-                            self.restartEngineWithDevice(preferredDevice)
-                        } else {
-                            DebugLogger.shared.info("Not recording - updating binding for next session", source: "ASRService")
-                            _ = self.setEngineInputDevice(
-                                deviceID: preferredDevice.id,
-                                deviceUID: preferredDevice.uid,
-                                deviceName: preferredDevice.name
-                            )
-                        }
-                    }
+                // Register any newly-seen devices in the ranking (appends if unknown, updates name if changed)
+                for device in currentDevices {
+                    SettingsStore.shared.ensureMicrophoneInRanking(uid: device.uid, name: device.name)
                 }
 
-                // Check for newly connected Bluetooth devices (auto-switch)
-                for device in currentDevices {
-                    if device.name.localizedCaseInsensitiveContains("airpods") ||
-                        device.name.localizedCaseInsensitiveContains("bluetooth")
-                    {
-                        if !cachedUIDs.contains(device.uid) {
-                            DebugLogger.shared.info(
-                                "🎧 New Bluetooth device detected: '\(device.name)'. Auto-switching...",
-                                source: "ASRService"
-                            )
+                // Find the highest-ranked available device
+                guard let bestDevice = SettingsStore.shared.preferredInputDeviceByRanking(from: currentDevices) else {
+                    self.cacheCurrentDeviceList(currentDevices)
+                    return
+                }
 
-                            SettingsStore.shared.preferredInputDeviceUID = device.uid
-                            DebugLogger.shared.debug("Updated preferred input device to: \(device.uid)", source: "ASRService")
+                // Keep preferredInputDeviceUID in sync for compatibility with other code paths
+                SettingsStore.shared.preferredInputDeviceUID = bestDevice.uid
 
-                            if self.isRunning {
-                                DebugLogger.shared.info("Recording in progress - restarting engine with new Bluetooth device", source: "ASRService")
-                                self.restartEngineWithDevice(device)
-                            } else {
-                                DebugLogger.shared.info("Not recording - Bluetooth device will be used on next recording", source: "ASRService")
-                            }
-                        }
-                    }
+                // Switch system default if it doesn't already match.
+                // handleDefaultInputChanged will restart the engine if recording is active.
+                if systemDefault?.uid != bestDevice.uid {
+                    DebugLogger.shared.info(
+                        "Switching to ranked preferred device '\(bestDevice.name)'",
+                        source: "ASRService"
+                    )
+                    _ = AudioDevice.setDefaultInputDevice(uid: bestDevice.uid)
                 }
 
                 self.cacheCurrentDeviceList(currentDevices)

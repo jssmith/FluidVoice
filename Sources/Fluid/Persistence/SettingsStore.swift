@@ -24,6 +24,7 @@ final class SettingsStore: ObservableObject {
         self.migrateDictationPromptProfilesIfNeeded()
         self.normalizePromptSelectionsIfNeeded()
         self.migrateOverlayBottomOffsetTo50IfNeeded()
+        self.migrateMicrophoneRankingIfNeeded()
     }
 
     // Keys
@@ -42,9 +43,11 @@ final class SettingsStore: ObservableObject {
         static let shareAnonymousAnalytics = "ShareAnonymousAnalytics"
         static let fluid1InterestCaptured = "Fluid1InterestCaptured"
         static let hotkeyShortcutKey = "HotkeyShortcutKey"
+        static let enhancedDictationHotkeyShortcut = "EnhancedDictationHotkeyShortcut"
         static let preferredInputDeviceUID = "PreferredInputDeviceUID"
         static let preferredOutputDeviceUID = "PreferredOutputDeviceUID"
         static let syncAudioDevicesWithSystem = "SyncAudioDevicesWithSystem"
+        static let microphoneRanking = "MicrophoneRanking"
         static let visualizerNoiseThreshold = "VisualizerNoiseThreshold"
         static let launchAtStartup = "LaunchAtStartup"
         static let showInDock = "ShowInDock"
@@ -906,6 +909,23 @@ final class SettingsStore: ObservableObject {
         }
     }
 
+    var enhancedDictationHotkeyShortcut: HotkeyShortcut {
+        get {
+            if let data = defaults.data(forKey: Keys.enhancedDictationHotkeyShortcut),
+               let shortcut = try? JSONDecoder().decode(HotkeyShortcut.self, from: data)
+            {
+                return shortcut
+            }
+            return HotkeyShortcut(keyCode: 61, modifierFlags: [.shift])
+        }
+        set {
+            objectWillChange.send()
+            if let data = try? JSONEncoder().encode(newValue) {
+                self.defaults.set(data, forKey: Keys.enhancedDictationHotkeyShortcut)
+            }
+        }
+    }
+
     var pressAndHoldMode: Bool {
         get { self.defaults.bool(forKey: Keys.pressAndHoldMode) }
         set { self.defaults.set(newValue, forKey: Keys.pressAndHoldMode) }
@@ -933,6 +953,87 @@ final class SettingsStore: ObservableObject {
     var copyTranscriptionToClipboard: Bool {
         get { self.defaults.bool(forKey: Keys.copyTranscriptionToClipboard) }
         set { self.defaults.set(newValue, forKey: Keys.copyTranscriptionToClipboard) }
+    }
+
+    // MARK: - Microphone Ranking
+
+    /// An entry in the ordered microphone preference list.
+    /// Disconnected devices are retained so they hold their position when reconnected.
+    struct MicrophoneRankEntry: Codable, Identifiable, Equatable {
+        var id: String { uid }
+        let uid: String
+        var name: String
+    }
+
+    /// Ordered list of microphone preferences. Index 0 = highest priority.
+    /// Persisted as JSON in UserDefaults. Disconnected devices stay in the list.
+    var microphoneRanking: [MicrophoneRankEntry] {
+        get {
+            guard let data = self.defaults.data(forKey: Keys.microphoneRanking),
+                  let decoded = try? JSONDecoder().decode([MicrophoneRankEntry].self, from: data)
+            else {
+                return []
+            }
+            return decoded
+        }
+        set {
+            objectWillChange.send()
+            if let encoded = try? JSONEncoder().encode(newValue) {
+                self.defaults.set(encoded, forKey: Keys.microphoneRanking)
+            }
+        }
+    }
+
+    /// Returns the highest-ranked device that is currently connected.
+    /// Returns nil if the ranking is empty or no ranked device is available.
+    func preferredInputDeviceByRanking(from availableDevices: [AudioDevice.Device]) -> AudioDevice.Device? {
+        let availableByUID = Dictionary(uniqueKeysWithValues: availableDevices.map { ($0.uid, $0) })
+        for entry in self.microphoneRanking {
+            if let device = availableByUID[entry.uid] {
+                return device
+            }
+        }
+        return nil
+    }
+
+    /// Ensures a device appears in the ranking. Appends at the end if unknown; updates name if it changed.
+    func ensureMicrophoneInRanking(uid: String, name: String) {
+        var ranking = self.microphoneRanking
+        if let idx = ranking.firstIndex(where: { $0.uid == uid }) {
+            guard ranking[idx].name != name else { return }
+            ranking[idx].name = name
+        } else {
+            ranking.append(MicrophoneRankEntry(uid: uid, name: name))
+        }
+        self.microphoneRanking = ranking
+    }
+
+    /// Promotes a device to rank 1 among currently-connected devices, but does NOT move it
+    /// above disconnected (cached) entries that rank higher.
+    ///
+    /// Example: ranking = [Desk (offline), AirPods (online), Built-in (online)]
+    /// Promote Built-in → [Desk (offline), Built-in (online), AirPods (online)]
+    func promoteMicrophoneToTopOfAvailable(uid: String, name: String, availableUIDs: Set<String>) {
+        var ranking = self.microphoneRanking
+        // Remove the entry from wherever it currently sits
+        ranking.removeAll { $0.uid == uid }
+        // Find the position of the first currently-connected entry
+        let firstAvailableIndex = ranking.firstIndex { availableUIDs.contains($0.uid) } ?? ranking.count
+        // Insert at that position (becomes top of connected group)
+        ranking.insert(MicrophoneRankEntry(uid: uid, name: name), at: firstAvailableIndex)
+        self.microphoneRanking = ranking
+    }
+
+    /// Seeds the ranking from the legacy `preferredInputDeviceUID` if no ranking is saved yet.
+    private func migrateMicrophoneRankingIfNeeded() {
+        guard self.defaults.data(forKey: Keys.microphoneRanking) == nil,
+              let legacyUID = self.defaults.string(forKey: Keys.preferredInputDeviceUID),
+              !legacyUID.isEmpty
+        else { return }
+        let entry = MicrophoneRankEntry(uid: legacyUID, name: "")
+        if let encoded = try? JSONEncoder().encode([entry]) {
+            self.defaults.set(encoded, forKey: Keys.microphoneRanking)
+        }
     }
 
     var preferredInputDeviceUID: String? {
